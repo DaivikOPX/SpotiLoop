@@ -25,7 +25,7 @@
 | :--- | :--- | :--- |
 | **🌐 Web Studio** | **[daivikopx.github.io/SpotiLoop](https://daivikopx.github.io/SpotiLoop/)** | Instant zero-install web app. Works in any browser on PC, Mac, iPad, or Chromebook. |
 | **📱 Android App** | **[Download Spoti-Loop.apk (v1.0.0)](https://github.com/DaivikOPX/SpotiLoop/releases/download/v1.0.0/Spoti-Loop.apk)** | Native Android build with background service and notification bar controls. |
-| **🎧 Spicetify Extension** | **[Spicetify Marketplace / Code](spicetify-extension/)** | Native Spotify desktop extension with timeline pins, 0ms latency, and hotkeys. |
+| **🎧 Spicetify Extension** | **[Spicetify Marketplace / Code](spicetify-extension/)** | Native Spotify desktop extension with timeline pins, local player controls, and hotkeys. |
 
 ---
 
@@ -59,6 +59,9 @@ Standard media players don't allow precision section looping. When practicing di
 * **Live Scrubbing**: Drag the glowing playhead across the progress bar for real-time timestamp updates and instantaneous seek on release.
 * **Direct Pin Dragging**: Touch and drag the **Green Point A** or **Red Point B** pins directly along the timeline to visually resize your loop region.
 * **Tap-to-Seek**: Tap anywhere along the timeline bar to jump playback instantly.
+
+### 🎚️ Custom Track Transitions (Experimental, Desktop)
+* The Spicetify extension can optionally use independently saved start and end markers to skip intros/outros while following Spotify's queue. A brief gap or intro snippet may remain because Spotify controls the audio handoff. See the [extension guide](spicetify-extension/README.md#custom-transitions-experimental).
 
 ### 🧹 Smart Song Transition Auto-Reset
 * When Spotify moves or skips to the next track, Spoti Loop automatically wipes all active markers and deactivates loop mode—ensuring old loop settings never accidentally loop the beginning of new songs.

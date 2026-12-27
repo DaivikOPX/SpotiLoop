@@ -2,6 +2,101 @@
 // SpotiLoop - High-Precision Minimalist Spotify A-B Looper for Spicetify
 // ============================================================================
 
+(function SpotiLoopModule() {
+// Independent controller: it never replaces Spotify's queue or touches audio data.
+function createTransitionEngine({ snapshot, readMarkers, seek, next, onError }) {
+    let enabled = false;
+    let occurrence = null;
+    let entryPending = false;
+    let endArmed = false;
+    let armedEnd = null;
+    let skipSent = false;
+
+    function reset(track, isEntry) {
+        occurrence = track ? track.key : null;
+        entryPending = isEntry;
+        endArmed = false;
+        armedEnd = null;
+        skipSent = false;
+    }
+
+    function setEnabled(value) {
+        enabled = Boolean(value);
+        reset(snapshot(), false);
+    }
+
+    function dispatch(action, ...args) {
+        try {
+            // Some player versions return a promise, others return void.
+            Promise.resolve(action(...args)).catch(onError);
+        } catch (error) {
+            onError(error);
+        }
+    }
+
+    function tick() {
+        if (!enabled) return;
+        const track = snapshot();
+        if (!track || !track.key) {
+            // Missing player state may be transient; never re-arm a skip on it.
+            return;
+        }
+        if (track.key !== occurrence) reset(track, true);
+        if (!track.supported || !track.playing) return;
+        const { progress, duration } = track;
+        if (!Number.isFinite(progress) || !Number.isFinite(duration) ||
+            duration <= 0 || progress < 0 || progress > duration) return;
+
+        const markers = readMarkers(track.uri);
+        const { start, end } = markers;
+        // Ignore invalid/outdated markers together rather than skipping a song.
+        if ((start !== null && (!Number.isInteger(start) || start < 0 || start === 1 || start >= duration)) ||
+            (end !== null && (!Number.isInteger(end) || end <= 0 || end > duration)) ||
+            (start !== null && end !== null && start >= end)) {
+            entryPending = false;
+            endArmed = false;
+            armedEnd = null;
+            return;
+        }
+        if (entryPending) {
+            entryPending = false;
+            // Never rewind a manually selected track that already passed its start.
+            if (start !== null && start > 0 && progress < start) {
+                // Arm the end only after observing a valid below-end position.
+                dispatch(seek, start);
+                return;
+            }
+        }
+        if (armedEnd !== end) {
+            endArmed = false;
+            armedEnd = end;
+        }
+        if (end === null || end === duration || track.repeatOne || skipSent) {
+            endArmed = false;
+            return;
+        }
+        // Require a below-marker observation on this occurrence; this avoids
+        // skipping the new song due to stale progress from the previous song.
+        if (progress < end) {
+            endArmed = true;
+            return;
+        }
+        if (!endArmed) return;
+        // One next command per occurrence even if the player is slow or fails.
+        skipSent = true;
+        endArmed = false;
+        dispatch(next);
+    }
+
+    return { get enabled() { return enabled; }, setEnabled, tick };
+}
+
+    // Run the controller in Node tests without Spotify or a DOM.
+    if (typeof window === 'undefined' && typeof module !== 'undefined') {
+        module.exports = { createTransitionEngine };
+        return;
+    }
+
 (function SpotiLoopInit() {
     // Wait until Spicetify Core APIs are ready
     if (!window.Spicetify || !Spicetify.Player || !Spicetify.Playbar || !Spicetify.showNotification) {
@@ -28,6 +123,17 @@
         lastSeekTime: 0,
         activeTrackUri: null,
     };
+
+    const transitionEngine = createTransitionEngine({
+        snapshot: transitionSnapshot,
+        readMarkers: readTransitionMarkers,
+        seek: ms => Spicetify.Player.seek(ms),
+        next: () => Spicetify.Player.next(),
+        onError: error => {
+            console.warn('[SpotiLoop] Transition command failed', error);
+            Spicetify.showNotification('SpotiLoop: Transition failed; no automatic retry.');
+        },
+    });
 
     let checkInterval = null;
     let timelineObserver = null;
@@ -134,6 +240,95 @@
         return Spicetify.Player.data?.item?.uri || null;
     }
 
+    // Separate storage keeps transition markers independent of the A-B presets.
+    function transitionSnapshot() {
+        const item = Spicetify.Player.data?.item;
+        if (!item?.uri) return null;
+        return {
+            uri: item.uri,
+            // Use the queue occurrence ID when Spotify exposes one.
+            key: item.uid ? JSON.stringify([item.uri, item.uid]) : item.uri,
+            supported: item.uri.startsWith('spotify:track:'),
+            playing: Spicetify.Player.isPlaying(),
+            progress: Spicetify.Player.getProgress(),
+            duration: Spicetify.Player.getDuration(),
+            repeatOne: Spicetify.Player.getRepeat?.() === 2,
+        };
+    }
+
+    let transitionMarkerCache = null;
+    function readTransitionMarkers(uri) {
+        if (transitionMarkerCache?.uri === uri) return { ...transitionMarkerCache.markers };
+        try {
+            const saved = JSON.parse(localStorage.getItem(`spotiloop_transition_${uri}`));
+            const markers = {
+                start: Number.isInteger(saved?.start) ? saved.start : null,
+                end: Number.isInteger(saved?.end) ? saved.end : null,
+            };
+            transitionMarkerCache = { uri, markers };
+            return { ...markers };
+        } catch (_) {
+            return { start: null, end: null };
+        }
+    }
+
+    function formatTransitionTime(ms) {
+        if (ms == null) return '';
+        return `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
+    }
+
+    function parseTransitionTime(value) {
+        const text = value.trim();
+        const match = /^(?:(\d+):)?(\d+(?:\.\d{1,3})?)$/.exec(text);
+        if (!match || (match[1] && Number(match[2]) >= 60)) return NaN;
+        return Math.round(((Number(match[1]) || 0) * 60 + Number(match[2])) * 1000);
+    }
+
+    function setTransitionMarker(kind, value, expectedUri) {
+        const track = transitionSnapshot();
+        if (!track?.supported || track.uri !== expectedUri ||
+            !Number.isFinite(track.duration) || track.duration <= 0) return false;
+        const markers = readTransitionMarkers(track.uri);
+        if (value !== null && (!Number.isInteger(value) || value < 0 ||
+            value > track.duration || (kind === 'end' && value === 0) ||
+            (kind === 'start' && (value === 1 || value >= track.duration)))) {
+            Spicetify.showNotification('SpotiLoop: Enter a valid time within this track.');
+            return false;
+        }
+        markers[kind] = value;
+        if (markers.start !== null && markers.end !== null && markers.start >= markers.end) {
+            Spicetify.showNotification('SpotiLoop: Start must be before end.');
+            return false;
+        }
+        try {
+            const key = `spotiloop_transition_${track.uri}`;
+            if (markers.start === null && markers.end === null) localStorage.removeItem(key);
+            else localStorage.setItem(key, JSON.stringify(markers));
+            transitionMarkerCache = { uri: track.uri, markers };
+            return true;
+        } catch (_) {
+            Spicetify.showNotification('SpotiLoop: Could not save transition markers.');
+            return false;
+        }
+    }
+
+    function setTransitionEnabled(value) {
+        if (value && (typeof Spicetify.Player.next !== 'function' ||
+            typeof Spicetify.Player.getRepeat !== 'function')) {
+            Spicetify.showNotification('SpotiLoop: Update Spicetify to use transitions.');
+            updateAll();
+            return;
+        }
+        // Explicitly stop an active A-B loop. Turning transitions off does not
+        // restart it; users can enable looping again whenever they want.
+        if (value && state.enabled) {
+            state.enabled = false;
+            saveCurrentTrackLoop();
+        }
+        transitionEngine.setEnabled(value);
+        updateAll();
+    }
+
     function saveCurrentTrackLoop() {
         const uri = getTrackUri();
         if (!uri) return;
@@ -158,7 +353,7 @@
                 const data = JSON.parse(raw);
                 state.pointA = data.pointA ?? null;
                 state.pointB = data.pointB ?? null;
-                state.enabled = data.enabled ?? false;
+                state.enabled = !transitionEngine.enabled && (data.enabled ?? false);
                 state.loopCount = 0;
             } else {
                 state.pointA = null;
@@ -176,7 +371,7 @@
     }
 
     // ========================================================================
-    // 2. HIGH-PRECISION 0ms LOOP ENGINE
+    // 2. HIGH-PRECISION LOCAL LOOP ENGINE
     // ========================================================================
     function startEngine() {
         if (checkInterval) clearInterval(checkInterval);
@@ -184,6 +379,10 @@
     }
 
     function tick() {
+        if (transitionEngine.enabled) {
+            transitionEngine.tick();
+            return;
+        }
         if (!state.enabled || state.pointA == null || state.pointB == null) return;
         if (state.pointA >= state.pointB) return;
         if (!Spicetify.Player.isPlaying()) return;
@@ -576,6 +775,35 @@
                 border-color: rgba(255, 255, 255, 0.18) !important;
             }
 
+            /* Independent opt-in track transition controls. */
+            #spotiloop-flyout {
+                max-height: calc(100vh - 112px);
+                overflow-y: auto !important;
+            }
+            .spotiloop-transition-summary {
+                cursor: pointer;
+                font-size: 12px;
+                font-weight: 700;
+                color: #B3B3B3;
+            }
+            .spotiloop-transition-controls {
+                display: grid;
+                gap: 8px;
+                margin-top: 10px;
+            }
+            .spotiloop-transition-controls label {
+                font-size: 11px;
+                color: #B3B3B3;
+            }
+            .spotiloop-transition-controls input[type="checkbox"] {
+                accent-color: #1DB954;
+            }
+            .spotiloop-transition-controls small {
+                font-size: 10px;
+                line-height: 1.4;
+                color: #A0A0A0;
+            }
+
             /* Footer */
             .spotiloop-footer {
                 display: flex !important;
@@ -853,6 +1081,24 @@
                 </div>
             </div>
 
+            <details class="spotiloop-section" id="spotiloop-transitions">
+                <summary class="spotiloop-transition-summary" id="spotiloop-transition-summary">Custom transitions · Off</summary>
+                <div class="spotiloop-transition-controls">
+                    <label><input type="checkbox" id="spotiloop-transition-toggle"/> Enable custom transitions</label>
+                    <div class="spotiloop-row">
+                        <label for="spotiloop-transition-start">Start</label>
+                        <input type="text" class="spotiloop-time-input" id="spotiloop-transition-start" placeholder="0:00" spellcheck="false"/>
+                        <button type="button" class="spotiloop-icon-btn" id="spotiloop-transition-start-now" aria-label="Set start to current time" title="Set start to current time">${ICON_SET}</button>
+                    </div>
+                    <div class="spotiloop-row">
+                        <label for="spotiloop-transition-end">End</label>
+                        <input type="text" class="spotiloop-time-input" id="spotiloop-transition-end" placeholder="Track end" spellcheck="false"/>
+                        <button type="button" class="spotiloop-icon-btn" id="spotiloop-transition-end-now" aria-label="Set end to current time" title="Set end to current time">${ICON_SET}</button>
+                    </div>
+                    <small>Saved per song. Blank = untrimmed. Uses Spotify's queue; transitions may have a brief gap.</small>
+                </div>
+            </details>
+
             <!-- Minimal Footer -->
             <div class="spotiloop-footer">
                 <span class="spotiloop-hint">[ A | ] B | \\ Loop</span>
@@ -865,6 +1111,30 @@
         // Bind Flyout Controls
         const toggleBtn = flyout.querySelector('#spotiloop-toggle-btn');
         toggleBtn.addEventListener('click', toggleLoop);
+
+        flyout.querySelector('#spotiloop-transition-toggle').addEventListener('change', event => {
+            setTransitionEnabled(event.target.checked);
+        });
+        for (const kind of ['start', 'end']) {
+            const input = flyout.querySelector(`#spotiloop-transition-${kind}`);
+            input.addEventListener('focus', () => { input.dataset.track = getTrackUri() || ''; });
+            input.addEventListener('blur', () => {
+                // A focused edit from the previous song must not leak into a new one.
+                if (input.dataset.track === getTrackUri()) {
+                    const text = input.value.trim();
+                    const value = text === '' ? null : parseTransitionTime(text);
+                    setTransitionMarker(kind, value, input.dataset.track);
+                }
+                updateTransitionControls(flyout, true);
+            });
+            input.addEventListener('keydown', event => {
+                if (event.key === 'Enter') input.blur();
+            });
+            flyout.querySelector(`#spotiloop-transition-${kind}-now`).addEventListener('click', () => {
+                setTransitionMarker(kind, Math.round(Spicetify.Player.getProgress()), getTrackUri());
+                updateTransitionControls(flyout, true);
+            });
+        }
 
         const inputA = flyout.querySelector('#spotiloop-input-a');
         const inputB = flyout.querySelector('#spotiloop-input-b');
@@ -1002,6 +1272,26 @@
         flyout.style.bottom = `${bottomOffset}px`;
     }
 
+    function updateTransitionControls(flyout, force = false) {
+        const uri = getTrackUri();
+        const supported = Boolean(uri?.startsWith('spotify:track:'));
+        const markers = readTransitionMarkers(uri);
+        const toggle = flyout.querySelector('#spotiloop-transition-toggle');
+        toggle.checked = transitionEngine.enabled;
+        flyout.querySelector('#spotiloop-transition-summary').textContent =
+            `Custom transitions · ${transitionEngine.enabled ? 'On' : 'Off'}`;
+        for (const kind of ['start', 'end']) {
+            const input = flyout.querySelector(`#spotiloop-transition-${kind}`);
+            input.disabled = !supported;
+            flyout.querySelector(`#spotiloop-transition-${kind}-now`).disabled = !supported;
+            if (force || document.activeElement !== input || input.dataset.track !== uri) {
+                input.value = formatTransitionTime(markers[kind]);
+                // On a song change, don't carry the old song's focused input over.
+                if (document.activeElement === input && input.dataset.track !== uri) input.blur();
+            }
+        }
+    }
+
     function updateFlyout() {
         const flyout = document.getElementById('spotiloop-flyout');
         if (!flyout) return;
@@ -1023,6 +1313,7 @@
         }
 
         updateLoopCountDisplay();
+        updateTransitionControls(flyout);
     }
 
     function updateLoopCountDisplay() {
@@ -1127,6 +1418,7 @@
     // 7. PLAYBAR BUTTON & ACTIONS
     // ========================================================================
     function toggleLoop() {
+        if (transitionEngine.enabled) transitionEngine.setEnabled(false);
         if (state.pointA == null && state.pointB == null) {
             state.pointA = Math.round(Spicetify.Player.getProgress());
             state.pointB = Math.min(Spicetify.Player.getDuration(), state.pointA + 10000);
@@ -1153,13 +1445,15 @@
     function updateAll() {
         const btn = document.getElementById('spotiloop-playbar-btn');
         if (btn) {
-            if (state.enabled) {
+            if (state.enabled || transitionEngine.enabled) {
                 btn.classList.add('spotiloop-btn-active');
             } else {
                 btn.classList.remove('spotiloop-btn-active');
             }
 
-            const tooltip = `SpotiLoop: ${state.enabled ? 'ACTIVE' : 'OFF'} [${formatTime(state.pointA)} ➔ ${formatTime(state.pointB)}]`;
+            const tooltip = transitionEngine.enabled
+                ? 'SpotiLoop: Custom transitions ON'
+                : `SpotiLoop: ${state.enabled ? 'ACTIVE' : 'OFF'} [${formatTime(state.pointA)} ➔ ${formatTime(state.pointB)}]`;
             btn.setAttribute('title', tooltip);
         }
 
@@ -1294,6 +1588,7 @@
                 setupTimelineScrubber();
                 ensurePlaybarButtonInDOM();
             }
+            if (transitionEngine.enabled && newUri === getTrackUri()) transitionEngine.tick();
         });
     }
 
@@ -1327,5 +1622,6 @@
         loadTrackLoop(currentUri);
     }
 
-    console.log('[SpotiLoop] Extension initialized successfully with 0ms local loop engine!');
+    console.log('[SpotiLoop] Extension initialized with local loop and custom transition controls.');
+})();
 })();
